@@ -9,8 +9,8 @@ A Python Class for processing and analyzing sonar data.
 | Name            | Type                          | Description                                                                 |
 |-----------------|-------------------------------|-----------------------------------------------------------------------------|
 | `surveyxyz`     | `tuple` or `None`             | The (x, y, z) coordinates of the survey datum in the input CRS.             |
-| `surveyxyzWGS84`| `tuple` or `None`             | The (lat, lon, elevation) of the survey datum in WGS84.                     |
-| `year`          | `int`, default=`2024`         | Year of the survey.                                                         |
+| `surveyxyzWGS84`| `tuple` or `None`             | The (lon, lat, elevation ft) of the survey datum in WGS84. Longitude first. |
+| `year`          | `float`, default=`2024`       | Decimal year of the survey (declination epoch). `cwr_to_dfT()` and `dmv_to_dfT()` replace it with the date stored in the file. |
 | `metric`        | `bool`, default=`False`       | Whether units are in meters (True) or feet (False).                         |
 | `crs`           | `str` or `pyproj.CRS`         | Input coordinate reference system.                                          |
 | `utm_shp_path`  | `str` or `None`, optional     | Path to the UTM zone shapefile. Defaults to a world UTM grid if not set.    |
@@ -33,6 +33,8 @@ A Python Class for processing and analyzing sonar data.
 | `surveyxyzUTM`   | `tuple`                       | Survey datum in UTM coordinates.                                           |
 | `xyz_gdf`        | `geopandas.GeoDataFrame`      | 3D point cloud in UTM.                                                     |
 | `xyz_gdfCRS`     | `geopandas.GeoDataFrame`      | 3D point cloud in final user-specified CRS.                                |
+| `year`           | `float`                       | Decimal year used for the declination.                                     |
+| `survey_date`    | `datetime` or `None`          | Survey date read from a `.cwr` / `.dmv` file.                              |
 
 ---
 
@@ -138,6 +140,71 @@ Each row in the DataFrame represents a single sonar shot and includes:
 **Returns:**
 
 - `dfT` (`pandas.DataFrame`): Reformatted long-form DataFrame.
+
+---
+
+### `cwr_to_dfT(path, use_file_date=True)`
+
+Reads a Sonarwire `.cwr` file directly into a `dfT` DataFrame, with no LWT export needed.
+There are 128 bearings per sweep (2.8125°), at full precision; the LWT export rounds `r` to 0.1 ft.
+
+**Parameters:**
+
+- `path` (`str`): Path to the `.cwr` file.
+- `use_file_date` (`bool`, default `True`): Use the survey date in the file as the declination epoch. This sets `year` and `survey_date` and recomputes `magdec`.
+
+**Returns:**
+
+- `dfT` (`pandas.DataFrame`): `depth, tilt, range, vos, cAzi, r`. `dfT.attrs` holds `date`, `decimal_year`, `client` and `labels`.
+
+---
+
+### `dmv_to_dfT(path, use_file_date=True, drop_empty=True)`
+
+Reads a FLODIM DimCav `.dmv` file directly into a `dfT` DataFrame.
+
+**Parameters:**
+
+- `path` (`str`): Path to the `.dmv` file.
+- `use_file_date` (`bool`, default `True`): Use the `Date` property stored in the file as the declination epoch.
+- `drop_empty` (`bool`, default `True`): Drop shots with no valid echo pick, matching what the DimCav export keeps.
+
+**Returns:**
+
+- `dfT` (`pandas.DataFrame`): `depth, tilt, range, vos, cAzi, r`. `range` is NaN, because DMV has no LWT-style range setting. `dfT.attrs` holds the report properties (Client, Site, Cavity, ...) plus `date` and `decimal_year`.
+
+**Notes:**
+
+- Where every echo of a ping was rejected, the DimCav CSV export writes a value it computes at export time. That value is not stored in the `.dmv`, so those shots are dropped (or NaN with `drop_empty=False`).
+- A `.dmv` holding only processed profiles/mesh (no raw shots) raises a `ValueError`.
+
+---
+
+### `dat_to_dfT(path)`
+
+Opens a SOCON `.dat` file directly and returns a `dfT`. Only horizontal sections are read (`tilt` = 0).
+
+**Parameters:**
+
+- `path` (`str`): Path to the `.dat` file.
+
+**Returns:**
+
+- `dfT` (`pandas.DataFrame`): `depth, r, cAzi, tilt`.
+
+---
+
+### `set_year(year)`
+
+Sets the survey epoch and recomputes the magnetic declination.
+
+**Parameters:**
+
+- `year` (`float`): Decimal year of the survey, e.g. from `read_survey_date()`.
+
+**Returns:**
+
+- `magdec` (`float`): Magnetic declination in degrees.
 
 ---
 
@@ -317,3 +384,42 @@ Converts a DMS (degrees° minutes' seconds") string to decimal degrees.
 **Returns:**
 
 - `dd` (`float`): Decimal degree value (negative if S or W)
+
+---
+
+## Module functions
+
+### `read_cwr(path)`
+
+Reads a Sonarwire `.cwr` file into a `dfT`, the same output as `SonarPy.cwr_to_dfT()` but without a `SonarPy` object. A UTF-16 text file with a `.cwr` name (a re-saved export) raises a `ValueError`.
+
+### `read_dmv(path, drop_empty=True)`
+
+Reads a FLODIM DimCav `.dmv` file into a `dfT`, the same output as `SonarPy.dmv_to_dfT()` but without a `SonarPy` object.
+
+### `read_dmv_full(path, echoes=False)`
+
+Reads every sonar table from a `.dmv` file and returns a dict:
+
+- `meta`: report properties plus `date` and `decimal_year`.
+- `sections`: one row per sweep (`section_id, run, depth, tilt, vos, n_shots`).
+- `picks`: one row per (section, shot) with `depth, tilt, bearing, range_ft, x, y, z, n_candidates`.
+- `candidates`: every echo point picked for each shot, including rejected ones (`valid = 0`).
+- `echoes`: `{shot_id: uint8 echo trace}`, returned only when `echoes=True`.
+
+### `dmv_wall_table(path, decimals=1, drop_empty=True)`
+
+Builds a long-format wall-range table in the DimCav CSV export layout: `section_id, depth, tilt, bearing, range_ft, vos, x, y, z`.
+
+### `read_survey_date(path)`
+
+Returns `(date, decimal_year)` stored in a `.cwr` or `.dmv` file without decoding the sonar data, or `(None, None)` if no date is found.
+
+```python
+date, year = read_survey_date('00-2204.cwr')
+sp = SonarPy(surveyxyz=..., surveyxyzWGS84=..., year=year, crs='EPSG:2272')
+```
+
+### `decimal_year(d)`
+
+Converts a `date` or `datetime` to a decimal year (e.g. 2022-04-15 → 2022.2849).

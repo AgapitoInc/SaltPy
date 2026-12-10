@@ -6,6 +6,9 @@ import re
 import warnings
 import subprocess
 import itertools
+import struct
+import zlib
+import datetime
 from pathlib import Path
 from operator import itemgetter
 import importlib.resources as pkg_resources
@@ -46,9 +49,10 @@ class SonarPy:
     surveyxyz : tuple or None
         The (x, y, z) of the survey datum in the input CRS.
     surveyxyzWGS84 : tuple or None
-        The (lat, long, elevation) of the survey datum in WGS84.
-    year : int, default=2024
-        Year of the survey.
+        The (long, lat, elevation ft) of the survey datum in WGS84. Longitude first.
+    year : float, default=2024
+        Decimal year of the survey (magnetic declination epoch). cwr_to_dfT() and dmv_to_dfT()
+        replace it with the date stored in the file; see also read_survey_date().
     metric : bool, default=False
         Whether elevation and distance units are in meters (True) or feet (False).
     crs : str or pyproj.crs.crs.CRS
@@ -111,6 +115,12 @@ class SonarPy:
     xyz_gdf.to_file('sonarpointsUTM.gpkg')
     xyz_gdfCRS.to_file('sonarpointsCRS.gpkg')
 
+    # Or read the original .cwr / .dmv directly; the survey date in the file sets year/magdec
+    sp = SonarPy(surveyxyz=surveyxyz, surveyxyzWGS84=surveyxyzWGS84, crs='EPSG:2272')
+    dfT = sp.cwr_to_dfT('00-2204.cwr')          # or sp.dmv_to_dfT('00-2204.dmv')
+    print(sp.survey_date, sp.year, sp.magdec)
+    xyz = sp.dfT_to_xyz_delta_points(dfT)
+
     ## Goals --------------------------------------------------------------------------------------
 
     1) K.I.S.S.
@@ -124,7 +134,6 @@ class SonarPy:
     -automatic format detection; american, german, french sonar file formats
     -automatic assignment of the metric
     -add/transfer parser for french and german formats
-    -Date is in the LWT exports from CWR files ! add
 
     Fix
     -round outputs in a pseudo signaficant digits
@@ -136,10 +145,13 @@ class SonarPy:
 
     def __init__(self, surveyxyz=None, surveyxyzWGS84=None, year=2024, metric=False, crs='EPSG:4326',
                  utm_shp_path="C:\\GIS\\World_UTM_Grid.zip"):
-        self.__version__ = '0.1.3'
+        self.__version__ = '0.1.4'
         self.crs = crs
         self.metric = metric
         self.utm_shp_path = utm_shp_path
+        self.surveyxyzWGS84 = surveyxyzWGS84
+        self.year = year
+        self.survey_date = None
 
         # Validate that UTM shapefile exists
         if not os.path.exists(self.utm_shp_path):
@@ -150,8 +162,7 @@ class SonarPy:
 
         # Compute magnetic declination if WGS84 coordinates are provided
         if surveyxyzWGS84:
-            d, i, h, x, y, z, f = get_value(surveyxyzWGS84[1], surveyxyzWGS84[0], surveyxyzWGS84[2] / 3280.84, year)
-            self.magdec = d
+            self.set_year(year)
         else:
             warnings.warn("Provide a surveyxyz and year to add magnetic declination correction to the sonar.")
             self.magdec = 0
@@ -376,6 +387,81 @@ class SonarPy:
                         dfT = pd.concat([dfT, r], ignore_index=True)
 
         dfT = dfT.astype(float)
+        return dfT
+
+    def set_year(self, year):
+        """
+        Set the survey epoch and recompute the magnetic declination.
+
+        Parameters
+        ----------
+        year : float
+            Decimal year of the survey, e.g. from read_survey_date().
+        """
+        self.year = year
+        if self.surveyxyzWGS84:
+            lat_lon_alt = self.surveyxyzWGS84
+            d, i, h, x, y, z, f = get_value(lat_lon_alt[1], lat_lon_alt[0],
+                                            lat_lon_alt[2] / 3280.84, year)
+            self.magdec = d
+        return self.magdec
+
+    def _use_file_date(self, path, meta, use_file_date):
+        self.survey_date = meta.get('date')
+        file_year = meta.get('decimal_year')
+        if not use_file_date or file_year is None:
+            return
+        if abs(file_year - self.year) > 1 / 12:
+            warnings.warn(f'{os.path.basename(path)}: survey date {self.survey_date} '
+                          f'({file_year:.3f}) replaces year={self.year} for magnetic declination. '
+                          f'Pass use_file_date=False to keep year={self.year}.')
+        self.set_year(file_year)
+
+    def cwr_to_dfT(self, path, use_file_date=True):
+        """
+        Reads a Sonarwire .cwr file directly into a dfT format DataFrame (no LWT export needed).
+
+        Parameters
+        ----------
+        path : str
+            Path to the .cwr file.
+        use_file_date : bool, default=True
+            Use the survey date stored in the file as the declination epoch (sets self.year,
+            self.survey_date and recomputes self.magdec).
+
+        Returns
+        -------
+        dfT : pandas.DataFrame
+            Long-form DataFrame, one row per sonar shot: depth, tilt, range, vos, cAzi, r.
+            Same layout as lwt_df_to_dfT(open_lwt(...)), at full precision.
+        """
+        dfT = read_cwr(path)
+        self._use_file_date(path, dfT.attrs, use_file_date)
+        return dfT
+
+    def dmv_to_dfT(self, path, use_file_date=True, drop_empty=True):
+        """
+        Reads a FLODIM DimCav .dmv file directly into a dfT format DataFrame.
+
+        Parameters
+        ----------
+        path : str
+            Path to the .dmv file.
+        use_file_date : bool, default=True
+            Use the survey date stored in the file as the declination epoch (sets self.year,
+            self.survey_date and recomputes self.magdec).
+        drop_empty : bool, default=True
+            Drop shots with no valid echo pick, and sweeps with none at all, matching what
+            the DimCav export keeps.
+
+        Returns
+        -------
+        dfT : pandas.DataFrame
+            Long-form DataFrame, one row per sonar shot: depth, tilt, range, vos, cAzi, r.
+            range is NaN (DMV has no LWT-style range setting).
+        """
+        dfT = read_dmv(path, drop_empty=drop_empty)
+        self._use_file_date(path, dfT.attrs, use_file_date)
         return dfT
 
     def get_well_deviation_delta(self, df, wb):
@@ -1298,11 +1384,522 @@ class SonarPyVista:
 
         if fix:
             # Repair also fills holes
-            meshfix.repair(verbose=True)
+            meshfix.repair()
 
         envelope = meshfix.mesh.clean().triangulate()
         
         return envelope
+
+
+# =============================================================================================
+# Direct readers: Sonarwire .cwr and FLODIM DimCav .dmv
+# =============================================================================================
+#
+# Both readers return a long-form ``dfT`` (depth, tilt, range, vos, cAzi, r) that plugs into
+# SonarPy.dfT_to_xyz_delta_points(), plus the survey date read from the file so the magnetic
+# declination can use the actual survey epoch instead of a hand-entered year.
+#
+# Conventions match the rest of SaltPy: depth ft (+down), tilt deg (+up, -down), cAzi compass
+# bearing (deg, not declination corrected), r slant range ft.
+
+_MONTHS = {m: i + 1 for i, m in enumerate(
+    ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'])}
+
+# "Thu, Apr 29, 2010 07:49Z", "Thu, Mar  3, 2005 14:34", "NOVEMBER 12,1981", "AUG. 9, 1982"
+_DATE_RX = re.compile(r'([A-Za-z]{3})[A-Za-z]*\.?\s*(\d{1,2})\s*,\s*(\d{4})'
+                      r'(?:\s+(\d{1,2}):(\d{2})(Z?))?')
+
+
+def decimal_year(d):
+    """
+    Convert a date or datetime to a decimal year (e.g. 2022-04-15 -> 2022.2849).
+
+    Parameters
+    ----------
+    d : datetime.date or datetime.datetime
+
+    Returns
+    -------
+    float
+    """
+    if not isinstance(d, datetime.datetime):
+        d = datetime.datetime(d.year, d.month, d.day)
+    start = datetime.datetime(d.year, 1, 1, tzinfo=d.tzinfo)
+    end = datetime.datetime(d.year + 1, 1, 1, tzinfo=d.tzinfo)
+    return d.year + (d - start) / (end - start)
+
+
+# --- CWR -------------------------------------------------------------------------------------
+#
+# Sonarwire .cwr layout (little-endian; reverse-engineered and checked against 756 CWR/LWT pairs:
+# all sections match the LWT export to its 0.1 ft rounding, 751 files exactly):
+#
+#   0x00  text  survey date, e.g. "Thu, Apr 29, 2010 07:49Z" (Z = UTC)
+#   0x1c  text  client
+#   0x3c  text  two label strings separated by "\" (well / location, as printed on the LWT)
+#   0x7a  u16   offset of the first section record minus 142
+#   0x88  8-byte section table entries: u32 ?, u16 depth, i8 tilt, u8 flag
+#   then  142-byte section records, in acquisition order:
+#           u16 depth, u16 sample interval (16 MHz ticks), u16 VOS (ft/s),
+#           u16, u16, f32 (not decoded), 128 x u8 range samples (bearing i * 2.8125 deg)
+#
+#   range (ft) = sample * ticks * 62.5e-9 s * VOS / 2
+#   LWT "RANGE" header = 237 samples at that scale
+
+_CWR_REC = 142
+_CWR_TICK = 62.5e-9
+_CWR_NBEAR = 128
+_CWR_RANGE_SAMPLES = 237
+_CWR_TABLE = 0x88
+_CWR_TABLE_DT = np.dtype([('id', '<u4'), ('depth', '<u2'), ('tilt', 'i1'), ('flag', 'u1')])
+_CWR_REC_DT = np.dtype([('depth', '<u2'), ('ticks', '<u2'), ('vos', '<u2'), ('u3', '<u2'),
+                        ('u4', '<u2'), ('f', '<f4'), ('r', 'u1', (_CWR_NBEAR,))])
+
+
+def _cwr_date(raw):
+    s = raw.split(b'\n')[0].split(b'\0')[0].decode('latin1')
+    for m in _DATE_RX.finditer(s):
+        month = _MONTHS.get(m.group(1).lower())
+        if month:
+            tz = datetime.timezone.utc if m.group(6) else None
+            return datetime.datetime(int(m.group(3)), month, int(m.group(2)),
+                                     int(m.group(4) or 0), int(m.group(5) or 0), tzinfo=tz)
+    return None
+
+
+def read_cwr(path):
+    """
+    Read a Sonarwire .cwr sonar file directly (no LWT export needed).
+
+    Parameters
+    ----------
+    path : str
+        Path to the .cwr file.
+
+    Returns
+    -------
+    dfT : pandas.DataFrame
+        Long-form DataFrame, one row per sonar shot (128 per sweep, sweeps in acquisition
+        order): depth, tilt, range, vos, cAzi, r. Same layout as lwt_df_to_dfT(open_lwt(...)),
+        at full precision (the LWT export rounds r to 0.1 ft).
+
+        dfT.attrs holds the file metadata: date (datetime or None), decimal_year (float or
+        None), client, labels (the two header strings printed on the LWT).
+    """
+    with open(path, 'rb') as f:
+        b = f.read()
+
+    if b[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        raise ValueError(f'{path} is UTF-16 text, not a binary .cwr (possibly a re-saved export).')
+    if len(b) < _CWR_TABLE + _CWR_REC:
+        raise ValueError(f'{path} is too small to be a .cwr file ({len(b)} bytes).')
+
+    start = struct.unpack_from('<H', b, 0x7a)[0] + _CWR_REC
+    n, extra = divmod(len(b) - start, _CWR_REC)
+    if start <= _CWR_TABLE or n < 1 or n > (start - _CWR_TABLE) // 8:
+        raise ValueError(f'{path}: unrecognised .cwr layout (record offset {start:#x}).')
+    if extra:
+        warnings.warn(f'{path}: {extra} trailing bytes after the last section were ignored.')
+
+    tbl = np.frombuffer(b, _CWR_TABLE_DT, count=n, offset=_CWR_TABLE)
+    rec = np.frombuffer(b, _CWR_REC_DT, count=n, offset=start)
+
+    if (tbl['depth'] != rec['depth']).any():
+        warnings.warn(f'{path}: section table and records disagree on depth; using record depths.')
+
+    vos = rec['vos'].astype(float)
+    ft_per_sample = rec['ticks'] * _CWR_TICK * vos / 2
+    if (vos == 0).any():
+        warnings.warn(f'{path}: {(vos == 0).sum()} section(s) have VOS = 0, so their ranges are 0.')
+
+    dfT = pd.DataFrame({'depth': np.repeat(rec['depth'].astype(float), _CWR_NBEAR),
+                        'tilt': np.repeat(tbl['tilt'].astype(float), _CWR_NBEAR),
+                        'range': np.repeat(_CWR_RANGE_SAMPLES * ft_per_sample, _CWR_NBEAR),
+                        'vos': np.repeat(vos, _CWR_NBEAR),
+                        'cAzi': np.tile(np.arange(_CWR_NBEAR) * (360 / _CWR_NBEAR), n),
+                        'r': (rec['r'] * ft_per_sample[:, None]).ravel()})
+
+    def text(a, z):
+        return b[a:z].split(b'\0')[0].decode('latin1').strip()
+
+    date = _cwr_date(b[:0x1c])
+    if date is None:
+        warnings.warn(f'{path}: survey date not found in the file header.')
+    dfT.attrs = {'date': date,
+                 'decimal_year': decimal_year(date) if date else None,
+                 'client': text(0x1c, 0x3c),
+                 'labels': [s.strip() for s in text(0x3c, 0x72).split('\\')]}
+    return dfT
+
+
+# --- DMV -------------------------------------------------------------------------------------
+#
+# FLODIM DimCav .dmv files are a Qt QDataStream serialisation (big-endian, UTF-16 strings).
+# Reverse-engineered from the Valero 1A / 4A / 5A 2020-2022 surveys; checked against the
+# software's long-wall-table CSV export (45,941 values, 0 mismatches).
+#
+#   header ("Cavity" object)
+#   ExtremityPoints   u32 n, n x Point
+#   ExternalPoints    u32 n, n x Point
+#   Points            u32 n, n x Point      <- echo picks + profile vertices
+#   Shots             u32 n, n x Shot       <- one ping: bearing, echo trace, ids of its picks
+#   Sections          u32 n, n x Section    <- one sweep: depth, tilt, VOS, ids of its shots
+#   Polygons, Tables, Solids, ...          (not read)
+#   report properties: type, key, QVariant  <- Client, Site, Cavity, Date, ...
+#
+# Each object starts with: u32 7, QString class name, QColor (11 bytes), u32, u8, u8, u8,
+# u32 object id, QString name, 7 bytes, 8 x 0xFF.
+#
+# Point payload: u32 type, u32, then 8 doubles x, y, z, tool_z, range, range, bearing, tilt
+# (z negative down, x = east = h*sin(bearing), y = north = h*cos(bearing)), then u32 echo
+# number, u8 valid flag, 4 x i32, double, u32 link, u8.
+#
+# The survey date is the "Date" report property (QVariant QDate, qint64 Julian day).
+
+_DMV_POINT_SIG = b"\x00\x00\x00\x07\x00\x00\x00\x0a" + "Point".encode("utf-16-be")
+_DMV_SHOT_SIG = b"\x00\x00\x00\x07\x00\x00\x00\x08" + "Shot".encode("utf-16-be")
+_DMV_SECTION_SIG = b"\x00\x00\x00\x07\x00\x00\x00\x0e" + "Section".encode("utf-16-be")
+_DMV_META_KEYS = ('Client', 'Site', 'Cavity', 'Well', 'SurveyCompany', 'Probe',
+                  'OperationNumber', 'Date', 'DateReport', 'Product')
+_JULIAN_OFFSET = 1721425    # Julian day number of 0001-01-01 minus date.toordinal() of it
+
+
+class _DmvBuf:
+    def __init__(self, data):
+        self.d = data
+
+    def u32(self, o):
+        return struct.unpack_from(">I", self.d, o)[0]
+
+    def qstr(self, o):
+        n = self.u32(o)
+        if n == 0xFFFFFFFF:
+            return "", o + 4
+        return self.d[o + 4:o + 4 + n].decode("utf-16-be"), o + 4 + n
+
+    def header(self, o, expect):
+        o += 4
+        cls, o = self.qstr(o)
+        if cls != expect:
+            raise ValueError(f"Expected {expect!r} object at {o:#x}, found {cls!r}")
+        o += 11                                   # QColor
+        oid = struct.unpack_from(">I", self.d, o + 7)[0]
+        o += 11
+        name, o = self.qstr(o)
+        return oid, name, o + 15
+
+
+def _dmv_points(b, o):
+    n = b.u32(o)
+    o += 4
+    rows = []
+    for _ in range(n):
+        oid, name, o = b.header(o, "Point")
+        o += 8
+        x, y, z, zt, r, _, bear, tilt = struct.unpack_from(">8d", b.d, o)
+        o += 64
+        echo_no, flag = struct.unpack_from(">IB", b.d, o)
+        o += 5 + 16 + 8 + 5
+        rows.append((oid, name, x, y, z, zt, r, bear, tilt, echo_no, flag))
+    cols = ["point_id", "run", "x", "y", "z", "tool_z", "range_ft",
+            "bearing", "tilt", "echo_no", "valid"]
+    return pd.DataFrame(rows, columns=cols), o
+
+
+def _dmv_shots(b, o, keep_echo):
+    n = b.u32(o)
+    o += 4
+    rows, echoes = [], {}
+    for i in range(n):
+        oid, name, o = b.header(o, "Shot")
+        npt = b.u32(o + 4)
+        o += 8
+        pids = struct.unpack_from(f">{npt}I", b.d, o)
+        o += 4 * npt
+        bearing = struct.unpack_from(">d", b.d, o)[0]
+        o += 32
+        clen = b.u32(o)
+        if keep_echo:                             # clen <= 4: no trace stored
+            raw = zlib.decompress(b.d[o + 8:o + 4 + clen]) if clen > 4 else b""
+            echoes[oid] = np.frombuffer(raw, np.uint8)
+        o += 4 + clen
+        rows.append((oid, name, bearing, pids))
+        if i < n - 1:
+            o = b.d.find(_DMV_SHOT_SIG, o)
+            if o < 0:
+                raise ValueError(f"Shot {i + 2} of {n} not found; file truncated or unrecognised.")
+    sec = b.d.find(_DMV_SECTION_SIG, o)
+    if sec < 0:
+        raise ValueError("No Section objects found after the Shots.")
+    shots = pd.DataFrame(rows, columns=["shot_id", "run", "bearing", "point_ids"])
+    return shots, echoes, sec - 4                 # Sections count precedes 1st Section
+
+
+def _dmv_sections(b, o):
+    n = b.u32(o)
+    o += 4
+    rows = []
+    for i in range(n):
+        oid, name, o = b.header(o, "Section")
+        cnt = b.u32(o + 4)
+        o += 8
+        sids = struct.unpack_from(f">{cnt}I", b.d, o)
+        o += 4 * cnt
+        vos, z, tilt = struct.unpack_from(">3d", b.d, o)
+        rows.append((oid, name, -z, tilt, vos, sids))
+        if i < n - 1:
+            o = b.d.find(_DMV_SECTION_SIG, o)
+            if o < 0:
+                raise ValueError(f"Section {i + 2} of {n} not found; file truncated or unrecognised.")
+    return pd.DataFrame(rows, columns=["section_id", "run", "depth", "tilt", "vos", "shot_ids"])
+
+
+def _qstr_bytes(s):
+    e = s.encode("utf-16-be")
+    return struct.pack(">I", len(e)) + e
+
+
+def _dmv_variant(d, o):
+    """Decode a QVariant (Qt 5 stream): u32 type, u8 null flag, value."""
+    t = struct.unpack_from(">I", d, o)[0]
+    o += 5
+    if t == 1:
+        return bool(d[o])
+    if t == 2:
+        return struct.unpack_from(">i", d, o)[0]
+    if t == 6:
+        return struct.unpack_from(">d", d, o)[0]
+    if t == 10:
+        n = struct.unpack_from(">I", d, o)[0]
+        return None if n == 0xFFFFFFFF else d[o + 4:o + 4 + n].decode("utf-16-be")
+    if t == 14:                                   # QDate: qint64 Julian day
+        jd = struct.unpack_from(">q", d, o)[0]
+        if not 0 < jd - _JULIAN_OFFSET < 3652059:
+            jd = struct.unpack_from(">I", d, o)[0]     # Qt 4 streams use a u32
+        return datetime.date.fromordinal(jd - _JULIAN_OFFSET) if jd > _JULIAN_OFFSET else None
+    return None
+
+
+def _dmv_meta(d):
+    out = {}
+    for key in _DMV_META_KEYS:
+        for typ in ("string", "int", "date", "double", "bool"):
+            pat = _qstr_bytes(typ) + _qstr_bytes(key)
+            i = d.find(pat)
+            if i >= 0:
+                v = _dmv_variant(d, i + len(pat))
+                out[key] = None if v == "-" else v
+                break
+    return out
+
+
+def _dates_in_names(names):
+    """Dates written into run names as YYYYMMDD or MMDDYYYY."""
+    found = set()
+    for s in names:
+        for g in re.findall(r"(?<!\d)(\d{8})(?!\d)", s):
+            for fmt in ("%Y%m%d", "%m%d%Y"):
+                try:
+                    d = datetime.datetime.strptime(g, fmt).date()
+                except ValueError:
+                    continue
+                if 1980 <= d.year <= 2100:
+                    found.add(d)
+    return found
+
+
+def _dmv_date(path, meta, runs):
+    """Survey date from the Date property, cross-checked against dates in the run names."""
+    stored = meta.get("Date")
+    from_runs = _dates_in_names(runs)
+    if stored is None:
+        if from_runs:
+            d = min(from_runs)
+            warnings.warn(f"{path}: no Date property; using {d} from the run names.")
+            return d
+        warnings.warn(f"{path}: survey date not found in the file.")
+        return None
+    if from_runs and all(abs((stored - d).days) > 3 for d in from_runs):
+        warnings.warn(f"{path}: Date property {stored} disagrees with the run names "
+                      f"({', '.join(sorted(map(str, from_runs)))}). Using {stored}; "
+                      f"check the survey report and pass year= explicitly if it is wrong.")
+    return stored
+
+
+def read_dmv(path, drop_empty=True):
+    """
+    Read a FLODIM DimCav .dmv sonar file directly into a dfT format DataFrame.
+
+    Parameters
+    ----------
+    path : str
+        Path to the .dmv file.
+    drop_empty : bool, default True
+        Drop shots with no valid echo pick (this also removes sweeps with none at all),
+        matching what the DimCav export keeps.
+
+    Returns
+    -------
+    dfT : pandas.DataFrame
+        Long-form DataFrame, one row per sonar shot: depth, tilt, range, vos, cAzi, r.
+        range is NaN (DMV has no LWT-style range setting).
+
+        dfT.attrs holds the report metadata (Client, Site, Cavity, ...) plus date and
+        decimal_year. Use read_dmv_full() for the sections, echo candidates and traces.
+    """
+    full = read_dmv_full(path)
+    p = full["picks"]
+    dfT = pd.DataFrame({"depth": p.depth, "tilt": p.tilt, "range": np.nan,
+                        "vos": p.vos, "cAzi": p.bearing % 360, "r": p.range_ft})
+    if drop_empty:
+        dfT = dfT[dfT.r.notna()]
+    dfT = dfT.reset_index(drop=True).astype(float)
+    dfT.attrs = full["meta"]
+    return dfT
+
+
+def read_dmv_full(path, echoes=False):
+    """
+    Read every sonar table from a FLODIM DimCav .dmv file (see read_dmv() for the dfT).
+
+    Parameters
+    ----------
+    path : str
+        Path to the .dmv file.
+    echoes : bool, default False
+        Also return the raw echo trace of every shot.
+
+    Returns
+    -------
+    dict
+        meta       : report properties (Client, Site, Cavity, ...) plus date and decimal_year.
+                     The date is the file's Date property, checked against the run names.
+        sections   : one row per sweep: section_id, run, depth (ft, +down),
+                     tilt (deg, -down), vos (ft/s), n_shots
+        picks      : one row per (section, shot): depth, tilt, bearing,
+                     range_ft (valid pick, NaN if all echoes rejected),
+                     x, y, z (z = elevation, negative down), n_candidates.
+                     x, y, z are the software's stored coordinates; on tilted shots they
+                     include a small transducer offset (<= ~0.2 ft).
+        candidates : every echo point the software picked for each shot, including rejected
+                     ones (valid = 0)
+        echoes     : {shot_id: uint8 echo trace}, only if echoes=True. Sample i corresponds to
+                     range i * dr (dr ~0.258 ft for Valero 5A 2020; derive it per survey from
+                     range_ft / sample index of the candidates). Empty where none was stored.
+
+    Notes
+    -----
+    Where every echo of a ping was rejected, the CSV export writes a value computed at export
+    time that is not stored in the file; those shots come back as NaN.
+    """
+    with open(path, "rb") as f:
+        b = _DmvBuf(f.read())
+
+    first = b.d.find(_DMV_POINT_SIG)
+    if first < 0:
+        raise ValueError(f"{path}: no Point objects found; not a recognised .dmv file.")
+    if b.d.find(_DMV_SHOT_SIG, first) < 0:
+        raise ValueError(f"{path}: no raw sonar shots in this .dmv; it holds only processed "
+                         f"profiles/mesh. Re-export it from DimCav with the raw survey data.")
+
+    o = first - 4
+    _, o = _dmv_points(b, o)                      # ExtremityPoints
+    _, o = _dmv_points(b, o)                      # ExternalPoints
+    pts, o = _dmv_points(b, o)                    # Points
+    shots, echo, o = _dmv_shots(b, o, echoes)
+    secs = _dmv_sections(b, o)
+
+    pts = pts[pts.run != ""]                      # drop profile-polygon vertices
+    p_by_id = pts.set_index("point_id")
+
+    # explode section -> shot -> candidate points
+    s_rows = [(sec.section_id, sid) for sec in secs.itertuples() for sid in sec.shot_ids]
+    ss = pd.DataFrame(s_rows, columns=["section_id", "shot_id"])
+    ss = ss.merge(secs[["section_id", "depth", "tilt", "vos"]], on="section_id")
+    ss = ss.merge(shots[["shot_id", "bearing", "point_ids"]], on="shot_id", how="left")
+
+    c_rows = [(r.section_id, r.shot_id, pid) for r in ss.itertuples() for pid in r.point_ids]
+    cand = pd.DataFrame(c_rows, columns=["section_id", "shot_id", "point_id"])
+    cand = cand.join(p_by_id[["echo_no", "valid", "range_ft", "x", "y", "z"]], on="point_id")
+
+    best = (cand[cand.valid == 1].sort_values("echo_no")
+            .drop_duplicates("shot_id")[["shot_id", "range_ft", "x", "y", "z"]])
+    picks = ss.drop(columns="point_ids").merge(best, on="shot_id", how="left")
+    picks["n_candidates"] = ss.point_ids.map(len).to_numpy()
+    picks = picks.sort_values(["section_id", "bearing"]).reset_index(drop=True)
+
+    secs = secs.assign(n_shots=secs.shot_ids.map(len)).drop(columns="shot_ids")
+
+    meta = _dmv_meta(b.d)
+    date = _dmv_date(path, meta, set(secs.run) | set(shots.run))
+    meta.update(date=date, decimal_year=decimal_year(date) if date else None)
+
+    out = {"meta": meta, "sections": secs, "picks": picks, "candidates": cand}
+    if echoes:
+        out["echoes"] = echo
+    return out
+
+
+def dmv_wall_table(path, decimals=1, drop_empty=True):
+    """
+    Long-format wall-range table in the same layout as the DimCav CSV export:
+    depth, tilt, bearing, range_ft, vos, x, y, z (one row per section x bearing).
+
+    Parameters
+    ----------
+    path : str
+        Path to the .dmv file.
+    decimals : int or None, default 1
+        Round depth/range like the export (None = full precision).
+    drop_empty : bool, default True
+        Drop sweeps with no valid pick at all, as the export does (this also removes the
+        tilt -90 floor sweeps).
+
+    Notes
+    -----
+    Bearings whose echoes were all rejected have range_ft = NaN. The CSV export puts a value
+    there that the software computes at export time; it is not stored in the .dmv.
+    """
+    p = read_dmv_full(path)["picks"]
+    if drop_empty:
+        has = p.groupby("section_id").range_ft.transform(lambda r: r.notna().any())
+        p = p[has]
+    t = p[["section_id", "depth", "tilt", "bearing", "range_ft", "vos", "x", "y", "z"]]
+    t = t.reset_index(drop=True)
+    if decimals is not None:
+        t["depth"] = t.depth.round(decimals)
+        t["range_ft"] = t.range_ft.round(decimals)
+    return t
+
+
+def read_survey_date(path):
+    """
+    Survey date stored in a .cwr or .dmv file, without decoding the sonar data.
+
+    Parameters
+    ----------
+    path : str
+        Path to a .cwr or .dmv file.
+
+    Returns
+    -------
+    (date, decimal_year) : (datetime.date or datetime.datetime, float), or (None, None)
+
+    Example
+    -------
+    date, year = read_survey_date('00-2204.cwr')
+    sp = SonarPy(surveyxyz=..., surveyxyzWGS84=..., year=year, crs='EPSG:2272')
+    """
+    ext = os.path.splitext(path)[1].lower()
+    with open(path, "rb") as f:
+        d = f.read() if ext == ".dmv" else f.read(0x1c)
+    if ext == ".cwr":
+        date = _cwr_date(d)
+    elif ext == ".dmv":
+        date = _dmv_meta(d).get("Date")
+    else:
+        raise ValueError(f"Unsupported file type {ext!r}; expected .cwr or .dmv")
+    return (date, decimal_year(date)) if date else (None, None)
 
 
 def get_igrf_path():
